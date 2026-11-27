@@ -16,17 +16,14 @@ jobs:
           distribution: 'temurin'
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
-      - name: Accept Android SDK Licenses
+      - name: Install SDK, NDK, and CMake
         run: |
-          mkdir -p "${{ github.workspace }}/Android/sdk/licenses"
-          echo -e "\n8933bad161af4b78b86e83056a2bb7f3d0c5df56" > "${{ github.workspace }}/Android/sdk/licenses/android-sdk-license"
-          echo -e "\n84831b0e090d1a59bf779613045bc7a32173165b" > "${{ github.workspace }}/Android/sdk/licenses/android-sdk-preview-license"
+          yes | sdkmanager --licenses
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk-bundle"
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
       - name: Build Debug APK
-        run: gradle assembleDebug
-        env:
-          ANDROID_HOME: ${{ github.workspace }}/Android/sdk
+        run: gradle assembleDebug --stacktrace
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
