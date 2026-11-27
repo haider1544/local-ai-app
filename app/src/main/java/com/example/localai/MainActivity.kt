@@ -176,7 +176,9 @@ fun LocalAiScreen(nativeEngine: NativeEngine) {
                     messages.add(SavedMessage(text = reply, isUser = false))
                     isGenerating = false
                     persistCurrentSession()
-                } catch (e: Exception) {
+        }
+        }
+    } catch (e: Exception) {
                     isGenerating = false
                 }
 }
