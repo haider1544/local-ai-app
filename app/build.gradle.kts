@@ -11,11 +11,14 @@ android {
         applicationId = "com.example.localai"
         minSdk = 26
         targetSdk = 35
+    ndkVersion = "26.1.10909125"
         versionCode = 1
         versionName = "1.0"
 
         externalNativeBuild {
             cmake {
+                                path = file("src/main/cpp/CMakeLists.txt")
+                version = "3.22.1"
                 cppFlags += "-std=c++17 -O3"
             }
         }
@@ -27,13 +30,6 @@ android {
 
     composeOptions {
         kotlinCompilerExtensionVersion = "1.5.14"
-    }
-
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
-        }
     }
 
     compileOptions {
