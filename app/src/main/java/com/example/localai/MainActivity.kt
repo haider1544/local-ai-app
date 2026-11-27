@@ -176,5 +176,10 @@ fun LocalAiScreen(nativeEngine: NativeEngine) {
                     messages.add(SavedMessage(text = reply, isUser = false))
                     isGenerating = false
                     persistCurrentSession()
-EoF
-sed -i '/^ls -la ~\/my_ai_app/d' ~/my_ai_app/app/src/main/java/com/example/localai/MainActivity.kt
+                } catch (e: Exception) {
+                    isGenerating = false
+                }
+}
+}
+}
+}
