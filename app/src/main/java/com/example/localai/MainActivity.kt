@@ -4,7 +4,11 @@ import android.Manifest
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
+import android.content.Intent
 import android.os.Bundle
+import android.speech.RecognizerIntent
+import android.speech.tts.TextToSpeech
+import java.util.Locale
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -21,6 +25,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -63,6 +68,52 @@ fun LocalAiAppScreen(vm: ChatViewModel = viewModel()) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+
+    var ttsReady by remember { mutableStateOf(false) }
+    val tts = remember {
+        var engine: TextToSpeech? = null
+        engine = TextToSpeech(context) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val arRes = engine?.setLanguage(Locale("ar"))
+                if (arRes == TextToSpeech.LANG_MISSING_DATA || arRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    engine?.language = Locale.getDefault()
+                }
+                ttsReady = true
+            }
+        }
+        engine
+    }
+    DisposableEffect(Unit) {
+        onDispose { runCatching { tts?.stop(); tts?.shutdown() } }
+    }
+
+    val speechLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == ComponentActivity.RESULT_OK) {
+            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim().orEmpty()
+            if (spoken.isNotEmpty()) {
+                inputText = if (inputText.isBlank()) spoken else "$inputText $spoken"
+            }
+        }
+    }
+
+    val micPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-IQ")
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak now...")
+            }
+            runCatching { speechLauncher.launch(intent) }.onFailure {
+                Toast.makeText(context, "Speech recognition unavailable", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            Toast.makeText(context, "Microphone permission required", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     LaunchedEffect(Unit) { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS) }
@@ -155,6 +206,13 @@ fun LocalAiAppScreen(vm: ChatViewModel = viewModel()) {
                             IconButton(onClick = { imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = state.isModelLoaded && !state.isLoadingModel && !state.isGenerating) {
                                 Icon(Icons.Default.AddPhotoAlternate, "إرفاق صورة", tint = if (state.isVisionReady) MaterialTheme.colorScheme.primary else Color(0xFF90A4AE))
                             }
+                            IconButton(
+                                onClick = { micPermLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                                enabled = state.isModelLoaded && !state.isLoadingModel && !state.isGenerating
+                            ) {
+                                Icon(Icons.Default.Mic, "Voice input", tint = MaterialTheme.colorScheme.primary)
+                            }
+
                             OutlinedTextField(
                                 value = inputText, onValueChange = { inputText = it }, modifier = Modifier.weight(1f),
                                 placeholder = { Text(if (state.isModelLoaded) "اكتب رسالتك أو ارفع صورة..." else "اختر ملف نموذج GGUF أولاً...") },
