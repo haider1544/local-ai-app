@@ -3,7 +3,6 @@
 #include <vector>
 #include <atomic>
 #include <mutex>
-#include <cmath>
 #include <random>
 #include <algorithm>
 #include <cstdio>
@@ -22,7 +21,7 @@ namespace {
     llama_model* g_model = nullptr;
     llama_context* g_ctx = nullptr;
     std::atomic<bool> g_stop_requested{false};
-    int g_threads = 4;
+    int g_threads = 7;
     std::string g_last_error = "لا يوجد خطأ مسجل";
     std::string g_llama_logs;
 
@@ -101,53 +100,6 @@ namespace {
         }
     }
 
-    llama_token sample_token(llama_context* ctx, const llama_vocab* vocab, int batch_idx, float temp, std::mt19937& rng) {
-        const int n_vocab = llama_vocab_n_tokens(vocab);
-        const float* logits = llama_get_logits_ith(ctx, batch_idx);
-        if (n_vocab <= 0 || !logits) {
-            return 0;
-        }
-
-        if (temp <= 0.05f) {
-            int best_id = 0;
-            float best_val = logits[0];
-            for (int i = 1; i < n_vocab; ++i) {
-                if (logits[i] > best_val) {
-                    best_val = logits[i];
-                    best_id = i;
-                }
-            }
-            return static_cast<llama_token>(best_id);
-        }
-
-        const int top_k = std::min(40, n_vocab);
-        std::vector<std::pair<float, int>> candidates(n_vocab);
-        for (int i = 0; i < n_vocab; ++i) {
-            candidates[i] = {logits[i], i};
-        }
-        std::partial_sort(candidates.begin(), candidates.begin() + top_k, candidates.end(),
-                          [](const auto& a, const auto& b) { return a.first > b.first; });
-
-        float max_logit = candidates[0].first;
-        std::vector<double> probs(top_k);
-        double sum = 0.0;
-        for (int i = 0; i < top_k; ++i) {
-            double p = std::exp((candidates[i].first - max_logit) / temp);
-            probs[i] = p;
-            sum += p;
-        }
-        std::uniform_real_distribution<double> dist(0.0, sum);
-        double r = dist(rng);
-        double acc = 0.0;
-        for (int i = 0; i < top_k; ++i) {
-            acc += probs[i];
-            if (r <= acc) {
-                return static_cast<llama_token>(candidates[i].second);
-            }
-        }
-        return static_cast<llama_token>(candidates[0].second);
-    }
-
     bool try_create_context_locked(int n_ctx, int n_batch, int threads) {
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = n_ctx;
@@ -155,6 +107,8 @@ namespace {
         cparams.n_ubatch = n_batch;
         cparams.n_threads = threads;
         cparams.n_threads_batch = threads;
+        cparams.type_k = GGML_TYPE_Q8_0;
+        cparams.type_v = GGML_TYPE_Q8_0;
         g_ctx = llama_init_from_model(g_model, cparams);
         return g_ctx != nullptr;
     }
@@ -180,10 +134,6 @@ Java_com_example_localai_NativeEngine_loadModel(
     std::call_once(g_backend_init_flag, []() {
         llama_log_set([](enum ggml_log_level level, const char* text, void* /* user_data */) {
             if (!text) return;
-            __android_log_print(
-                level == GGML_LOG_LEVEL_ERROR ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO,
-                "llama.cpp", "%s", text
-            );
             if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN) {
                 std::lock_guard<std::mutex> llock(g_log_mutex);
                 if (g_llama_logs.size() < 2000) {
@@ -223,7 +173,7 @@ Java_com_example_localai_NativeEngine_loadModel(
         return JNI_FALSE;
     }
 
-    g_threads = (threads > 0) ? threads : 4;
+    g_threads = (threads > 0) ? threads : 7;
     g_stop_requested.store(false);
     LOGI("Loading GGUF model from: %s (threads=%d)", path.c_str(), g_threads);
 
@@ -232,19 +182,18 @@ Java_com_example_localai_NativeEngine_loadModel(
 
     if (!g_model) {
         std::string logs = get_recent_logs();
-        set_last_error("فشل المحرك في قراءة الأوزان من [" + path + "]" + (logs.empty() ? "" : " | " + logs));
+        set_last_error("فشل المحرك في قراءة الأوزان" + (logs.empty() ? "" : " | " + logs));
         return JNI_FALSE;
     }
 
-    if (try_create_context_locked(2048, 256, g_threads) ||
-        try_create_context_locked(1024, 128, g_threads) ||
-        try_create_context_locked(512, 64, g_threads)) {
+    if (try_create_context_locked(1024, 512, g_threads) ||
+        try_create_context_locked(512, 256, g_threads)) {
         LOGI("Model loaded successfully");
         return JNI_TRUE;
     }
 
     std::string logs = get_recent_logs();
-    set_last_error("فشل حجز ذاكرة السياق (RAM غير كافية)" + (logs.empty() ? "" : " | " + logs));
+    set_last_error("فشل حجز ذاكرة السياق" + (logs.empty() ? "" : " | " + logs));
     free_loaded_locked();
     return JNI_FALSE;
 }
@@ -319,39 +268,36 @@ Java_com_example_localai_NativeEngine_generateReplyStream(
     }
 
     const int batch_cap = std::max(1, static_cast<int>(llama_n_batch(g_ctx)));
-    llama_batch batch = llama_batch_init(batch_cap, 0, 1);
-
     for (int i = 0; i < n_prompt_tokens; i += batch_cap) {
         if (g_stop_requested.load()) {
-            llama_batch_free(batch);
             return env->NewStringUTF("");
         }
         int chunk = std::min(batch_cap, n_prompt_tokens - i);
-        batch.n_tokens = chunk;
-        for (int j = 0; j < chunk; ++j) {
-            batch.token[j] = tokens[i + j];
-            batch.pos[j] = i + j;
-            batch.n_seq_id[j] = 1;
-            batch.seq_id[j][0] = 0;
-            batch.logits[j] = (i + j == n_prompt_tokens - 1) ? 1 : 0;
-        }
+        llama_batch batch = llama_batch_get_one(tokens.data() + i, chunk);
         if (llama_decode(g_ctx, batch) != 0) {
-            llama_batch_free(batch);
             return env->NewStringUTF("حدث خطأ أثناء معالجة المدخلات في المحرك.");
         }
     }
 
-    std::mt19937 rng(std::random_device{}());
+    llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+    llama_sampler* smpl = llama_sampler_chain_init(sparams);
+    if (temperature <= 0.05f) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+    } else {
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.9f, 1));
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
+        llama_sampler_chain_add(smpl, llama_sampler_init_dist(std::random_device{}()));
+    }
+
     std::string full_output;
     std::string utf8_pending;
-    int n_cur = n_prompt_tokens;
-    int limit = std::min(maxTokens > 0 ? maxTokens : 512, n_ctx - n_cur - 4);
-    int last_logits_idx = batch.n_tokens - 1;
+    int limit = std::min(maxTokens > 0 ? maxTokens : 512, n_ctx - n_prompt_tokens - 4);
 
     for (int step = 0; step < limit; ++step) {
         if (g_stop_requested.load()) break;
 
-        llama_token next_id = sample_token(g_ctx, vocab, last_logits_idx, temperature, rng);
+        llama_token next_id = llama_sampler_sample(smpl, g_ctx, -1);
         if (llama_vocab_is_eog(vocab, next_id)) {
             break;
         }
@@ -375,21 +321,13 @@ Java_com_example_localai_NativeEngine_generateReplyStream(
             }
         }
 
-        batch.n_tokens = 1;
-        batch.token[0] = next_id;
-        batch.pos[0] = n_cur;
-        batch.n_seq_id[0] = 1;
-        batch.seq_id[0][0] = 0;
-        batch.logits[0] = 1;
-        n_cur += 1;
-        last_logits_idx = 0;
-
-        if (llama_decode(g_ctx, batch) != 0) {
+        llama_batch next_batch = llama_batch_get_one(&next_id, 1);
+        if (llama_decode(g_ctx, next_batch) != 0) {
             break;
         }
     }
 
-    llama_batch_free(batch);
+    llama_sampler_free(smpl);
     return env->NewStringUTF(full_output.c_str());
 }
 
@@ -413,7 +351,6 @@ Java_com_example_localai_NativeEngine_stopGeneration(
         JNIEnv* /* env */,
         jobject /* thiz */) {
     g_stop_requested.store(true);
-    LOGI("stopGeneration requested");
 }
 
 extern "C"
@@ -424,5 +361,4 @@ Java_com_example_localai_NativeEngine_unloadModel(
     g_stop_requested.store(true);
     std::lock_guard<std::mutex> lock(g_mutex);
     free_loaded_locked();
-    LOGI("Model unloaded");
 }
