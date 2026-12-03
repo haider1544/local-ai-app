@@ -26,56 +26,9 @@ namespace {
             g_ctx = nullptr;
         }
         if (g_model != nullptr) {
-#if defined(LLAMA_API_VERSION) || defined(llama_model_free)
-            llama_model_free(g_model);
-#else
             llama_free_model(g_model);
-#endif
             g_model = nullptr;
         }
-    }
-
-    llama_model* load_model_compat(const char* path, llama_model_params mparams) {
-#if defined(LLAMA_API_VERSION)
-        return llama_model_load_from_file(path, mparams);
-#else
-        return llama_load_model_from_file(path, mparams);
-#endif
-    }
-
-    llama_context* new_ctx_compat(llama_model* model, llama_context_params cparams) {
-#if defined(LLAMA_API_VERSION)
-        return llama_init_from_model(model, cparams);
-#else
-        return llama_new_context_with_model(model, cparams);
-#endif
-    }
-
-    int get_vocab_size_compat(const llama_model* model) {
-#if defined(LLAMA_API_VERSION)
-        const llama_vocab* vocab = llama_model_get_vocab(model);
-        return vocab ? llama_vocab_n_tokens(vocab) : 0;
-#else
-        return llama_n_vocab(model);
-#endif
-    }
-
-    bool is_eog_compat(const llama_model* model, llama_token token) {
-#if defined(LLAMA_API_VERSION)
-        const llama_vocab* vocab = llama_model_get_vocab(model);
-        return vocab ? llama_vocab_is_eog(vocab, token) : false;
-#else
-        return llama_token_is_eog(model, token);
-#endif
-    }
-
-    int token_to_piece_compat(const llama_model* model, llama_token token, char* buf, int length) {
-#if defined(LLAMA_API_VERSION)
-        const llama_vocab* vocab = llama_model_get_vocab(model);
-        return vocab ? llama_token_to_piece(vocab, token, buf, length, 0, true) : -1;
-#else
-        return llama_token_to_piece(model, token, buf, length, 0, true);
-#endif
     }
 
     size_t utf8_char_len(unsigned char lead) {
@@ -118,7 +71,7 @@ namespace {
     }
 
     llama_token sample_token(llama_context* ctx, llama_model* model, int batch_idx, float temp, std::mt19937& rng) {
-        const int n_vocab = get_vocab_size_compat(model);
+        const int n_vocab = llama_n_vocab(model);
         const float* logits = llama_get_logits_ith(ctx, batch_idx);
         if (n_vocab <= 0 || !logits) {
             return 0;
@@ -163,6 +116,16 @@ namespace {
         }
         return static_cast<llama_token>(candidates[0].second);
     }
+
+    bool try_create_context_locked(int n_ctx, int n_batch, int threads) {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = n_ctx;
+        cparams.n_batch = n_batch;
+        cparams.n_threads = threads;
+        cparams.n_threads_batch = threads;
+        g_ctx = llama_new_context_with_model(g_model, cparams);
+        return g_ctx != nullptr;
+    }
 }
 
 extern "C"
@@ -186,40 +149,31 @@ Java_com_example_localai_NativeEngine_loadModel(
     g_stop_requested.store(false);
     LOGI("Loading GGUF model from: %s (threads=%d)", path, g_threads);
 
-    llama_model_params mparams = llama_model_default_params();
-    mparams.use_mmap = false;
-    mparams.use_mlock = false;
+    bool mmap_modes[] = {true, false};
+    for (bool use_mmap : mmap_modes) {
+        llama_model_params mparams = llama_model_default_params();
+        mparams.use_mmap = use_mmap;
+        mparams.use_mlock = false;
 
-    g_model = load_model_compat(path, mparams);
-    if (!g_model) {
-        LOGI("Retrying loadModel with use_mmap = true");
-        mparams.use_mmap = true;
-        g_model = load_model_compat(path, mparams);
-    }
-    env->ReleaseStringUTFChars(modelPath, path);
+        g_model = llama_load_model_from_file(path, mparams);
+        if (!g_model) {
+            LOGE("llama_load_model_from_file failed with use_mmap=%d", use_mmap ? 1 : 0);
+            continue;
+        }
 
-    if (!g_model) {
-        LOGE("Failed to load model file");
-        return JNI_FALSE;
-    }
-
-    int ctx_sizes[] = {1024, 512};
-    for (int sz : ctx_sizes) {
-        llama_context_params cparams = llama_context_default_params();
-        cparams.n_ctx = sz;
-        cparams.n_batch = 128;
-        cparams.n_threads = g_threads;
-        cparams.n_threads_batch = g_threads;
-
-        g_ctx = new_ctx_compat(g_model, cparams);
-        if (g_ctx != nullptr) {
-            LOGI("Model loaded with n_ctx=%d", sz);
+        if (try_create_context_locked(1024, 128, g_threads) ||
+            try_create_context_locked(512, 64, g_threads)) {
+            env->ReleaseStringUTFChars(modelPath, path);
+            LOGI("Model loaded successfully (use_mmap=%d)", use_mmap ? 1 : 0);
             return JNI_TRUE;
         }
+
+        LOGE("Context creation failed for model (use_mmap=%d)", use_mmap ? 1 : 0);
+        free_loaded_locked();
     }
 
-    LOGE("Failed to create llama context");
-    free_loaded_locked();
+    env->ReleaseStringUTFChars(modelPath, path);
+    LOGE("All attempts to load model failed");
     return JNI_FALSE;
 }
 
@@ -248,41 +202,13 @@ Java_com_example_localai_NativeEngine_generateReplyStream(
     g_stop_requested.store(false);
     int active_threads = (threads > 0) ? threads : g_threads;
     llama_set_n_threads(g_ctx, active_threads, active_threads);
-#if defined(LLAMA_API_VERSION)
-    llama_memory_clear(llama_get_memory(g_ctx), true);
-#else
     llama_kv_cache_clear(g_ctx);
-#endif
 
     jclass cb_class = callback ? env->GetObjectClass(callback) : nullptr;
     jmethodID on_token_mid = cb_class ? env->GetMethodID(cb_class, "onToken", "(Ljava/lang/String;)V") : nullptr;
 
     const int n_ctx = static_cast<int>(llama_n_ctx(g_ctx));
     std::vector<llama_token> tokens(prompt.size() + 32);
-#if defined(LLAMA_API_VERSION)
-    const llama_vocab* vocab = llama_model_get_vocab(g_model);
-    int n_prompt_tokens = llama_tokenize(
-            vocab,
-            prompt.c_str(),
-            static_cast<int32_t>(prompt.size()),
-            tokens.data(),
-            static_cast<int32_t>(tokens.size()),
-            true,
-            true
-    );
-    if (n_prompt_tokens < 0) {
-        tokens.resize(-n_prompt_tokens);
-        n_prompt_tokens = llama_tokenize(
-                vocab,
-                prompt.c_str(),
-                static_cast<int32_t>(prompt.size()),
-                tokens.data(),
-                static_cast<int32_t>(tokens.size()),
-                true,
-                true
-        );
-    }
-#else
     int n_prompt_tokens = llama_tokenize(
             g_model,
             prompt.c_str(),
@@ -304,7 +230,6 @@ Java_com_example_localai_NativeEngine_generateReplyStream(
                 true
         );
     }
-#endif
     if (n_prompt_tokens <= 0) {
         return env->NewStringUTF("تعذر تحليل النص المدخل.");
     }
@@ -316,14 +241,15 @@ Java_com_example_localai_NativeEngine_generateReplyStream(
         n_prompt_tokens = static_cast<int>(tokens.size());
     }
 
-    llama_batch batch = llama_batch_init(128, 0, 1);
+    const int batch_cap = std::max(1, static_cast<int>(llama_n_batch(g_ctx)));
+    llama_batch batch = llama_batch_init(batch_cap, 0, 1);
 
-    for (int i = 0; i < n_prompt_tokens; i += 128) {
+    for (int i = 0; i < n_prompt_tokens; i += batch_cap) {
         if (g_stop_requested.load()) {
             llama_batch_free(batch);
             return env->NewStringUTF("");
         }
-        int chunk = std::min(128, n_prompt_tokens - i);
+        int chunk = std::min(batch_cap, n_prompt_tokens - i);
         batch.n_tokens = chunk;
         for (int j = 0; j < chunk; ++j) {
             batch.token[j] = tokens[i + j];
@@ -349,12 +275,12 @@ Java_com_example_localai_NativeEngine_generateReplyStream(
         if (g_stop_requested.load()) break;
 
         llama_token next_id = sample_token(g_ctx, g_model, last_logits_idx, temperature, rng);
-        if (is_eog_compat(g_model, next_id)) {
+        if (llama_token_is_eog(g_model, next_id)) {
             break;
         }
 
         char piece_buf[256];
-        int piece_len = token_to_piece_compat(g_model, next_id, piece_buf, sizeof(piece_buf));
+        int piece_len = llama_token_to_piece(g_model, next_id, piece_buf, sizeof(piece_buf), 0, true);
         if (piece_len > 0) {
             utf8_pending.append(piece_buf, piece_len);
             std::string ready = extract_valid_utf8(utf8_pending);
