@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import java.io.File
 import java.util.Locale
@@ -14,7 +15,8 @@ data class OpenedModelHandle(
     val displayName: String,
     val sizeFormatted: String,
     val nativePath: String,
-    val pfd: ParcelFileDescriptor?
+    val pfd: ParcelFileDescriptor?,
+    val diagnosticError: String? = null
 )
 
 object ModelStorageHelper {
@@ -48,50 +50,97 @@ object ModelStorageHelper {
             .apply()
     }
 
-    fun resolveDirectPath(context: Context, uri: Uri): String? {
-        if ("file".equals(uri.scheme, ignoreCase = true)) {
-            return uri.path
+    private fun findDirectFile(
+        context: Context,
+        uri: Uri,
+        displayName: String?,
+        dataColumnPath: String?
+    ): File? {
+        val extDir = Environment.getExternalStorageDirectory()
+        val candidates = LinkedHashSet<File>()
+
+        if (!dataColumnPath.isNullOrBlank() && dataColumnPath.startsWith("/")) {
+            candidates.add(File(dataColumnPath))
         }
+
+        if ("file".equals(uri.scheme, ignoreCase = true) && !uri.path.isNullOrBlank()) {
+            candidates.add(File(uri.path!!))
+        }
+
         try {
-            if (DocumentsContract.isDocumentUri(context, uri) &&
-                uri.authority == "com.android.externalstorage.documents"
-            ) {
+            if (DocumentsContract.isDocumentUri(context, uri)) {
                 val docId = DocumentsContract.getDocumentId(uri)
-                val parts = docId.split(":")
-                if (parts.size == 2 && parts[0].equals("primary", ignoreCase = true)) {
-                    val candidate = File(Environment.getExternalStorageDirectory(), parts[1])
-                    if (candidate.exists() && candidate.canRead()) {
-                        return candidate.absolutePath
+                if (docId.startsWith("raw:")) {
+                    candidates.add(File(docId.removePrefix("raw:")))
+                } else if (uri.authority == "com.android.externalstorage.documents") {
+                    val parts = docId.split(":")
+                    if (parts.size == 2 && parts[0].equals("primary", ignoreCase = true)) {
+                        candidates.add(File(extDir, parts[1]))
                     }
                 }
             }
         } catch (_: Exception) {
         }
-        return null
+
+        val rawPath = uri.path.orEmpty()
+        if (rawPath.contains("/storage/emulated/")) {
+            val idx = rawPath.indexOf("/storage/emulated/")
+            candidates.add(File(rawPath.substring(idx)))
+        }
+        if (rawPath.startsWith("/external_files/")) {
+            candidates.add(File(extDir, rawPath.removePrefix("/external_files/")))
+        }
+
+        val cleanName = displayName?.substringAfterLast('/')?.trim().orEmpty()
+        if (cleanName.isNotEmpty()) {
+            candidates.add(File(extDir, "AI_Models/$cleanName"))
+            candidates.add(File(extDir, "Download/$cleanName"))
+            candidates.add(File(extDir, cleanName))
+        }
+
+        return candidates.firstOrNull { it.exists() && it.isFile }
+    }
+
+    fun resolveDirectPath(context: Context, uri: Uri): String? {
+        val f = findDirectFile(context, uri, uri.lastPathSegment, null)
+        return if (f != null && f.canRead()) f.absolutePath else null
     }
 
     fun openModelDescriptor(context: Context, uri: Uri): OpenedModelHandle? {
         val resolver = context.contentResolver
         var displayName = uri.lastPathSegment ?: "model.gguf"
         var sizeBytes = -1L
+        var dataColumnPath: String? = null
 
-        resolver.query(uri, null, null, null, null)?.use { cursor ->
-            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-            if (cursor.moveToFirst()) {
-                if (nameIdx != -1) displayName = cursor.getString(nameIdx) ?: displayName
-                if (sizeIdx != -1) sizeBytes = cursor.getLong(sizeIdx)
+        runCatching {
+            resolver.query(uri, null, null, null, null)?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                val dataIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                if (cursor.moveToFirst()) {
+                    if (nameIdx != -1) displayName = cursor.getString(nameIdx) ?: displayName
+                    if (sizeIdx != -1) sizeBytes = cursor.getLong(sizeIdx)
+                    if (dataIdx != -1) dataColumnPath = cursor.getString(dataIdx)
+                }
             }
         }
 
-        val directPath = resolveDirectPath(context, uri)
-        if (directPath != null) {
-            val file = File(directPath)
-            if (sizeBytes <= 0) sizeBytes = file.length()
+        val directFile = findDirectFile(context, uri, displayName, dataColumnPath)
+        if (directFile != null) {
+            if (sizeBytes <= 0) sizeBytes = directFile.length()
+            if (!directFile.canRead()) {
+                return OpenedModelHandle(
+                    displayName = directFile.name,
+                    sizeFormatted = formatSize(sizeBytes),
+                    nativePath = directFile.absolutePath,
+                    pfd = null,
+                    diagnosticError = "تم العثور على الملف [${directFile.absolutePath}] لكن صلاحية الوصول مرفوضة. فعّل (الوصول إلى جميع الملفات) لتطبيق Local AI من إعدادات الهاتف."
+                )
+            }
             return OpenedModelHandle(
-                displayName = file.name,
+                displayName = directFile.name,
                 sizeFormatted = formatSize(sizeBytes),
-                nativePath = directPath,
+                nativePath = directFile.absolutePath,
                 pfd = null
             )
         }

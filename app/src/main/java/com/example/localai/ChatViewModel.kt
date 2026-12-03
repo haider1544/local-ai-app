@@ -57,6 +57,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             val context = getApplication<Application>()
             val opened = ModelStorageHelper.openModelDescriptor(context, uri)
+            if (opened?.diagnosticError != null) {
+                _uiState.update {
+                    it.copy(
+                        isLoadingModel = false,
+                        errorMessage = opened.diagnosticError
+                    )
+                }
+                return@launch
+            }
             if (opened == null) {
                 _uiState.update {
                     it.copy(
