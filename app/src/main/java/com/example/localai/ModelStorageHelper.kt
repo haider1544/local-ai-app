@@ -11,179 +11,100 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
 
-data class OpenedModelHandle(
-    val displayName: String,
-    val sizeFormatted: String,
-    val nativePath: String,
-    val pfd: ParcelFileDescriptor?,
-    val diagnosticError: String? = null
-)
+data class OpenedModelHandle(val displayName: String, val sizeFormatted: String, val nativePath: String, val pfd: ParcelFileDescriptor?, val diagnosticError: String? = null)
 
 object ModelStorageHelper {
     private const val PREFS_NAME = "local_ai_prefs"
     private const val KEY_LAST_URI = "last_model_uri"
+    private const val KEY_LAST_MMPROJ_URI = "last_mmproj_uri"
 
-    fun saveLastModelUri(context: Context, uri: Uri) {
-        try {
-            context.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-        } catch (_: Exception) {
-        }
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_LAST_URI, uri.toString())
-            .apply()
-    }
+    fun saveLastModelUri(context: Context, uri: Uri) { persistUri(context, uri); context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(KEY_LAST_URI, uri.toString()).apply() }
+    fun getLastModelUri(context: Context): Uri? = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LAST_URI, null)?.let { runCatching { Uri.parse(it) }.getOrNull() }
+    fun clearLastModelUri(context: Context) { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().remove(KEY_LAST_URI).apply() }
 
-    fun getLastModelUri(context: Context): Uri? {
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_LAST_URI, null) ?: return null
-        return runCatching { Uri.parse(raw) }.getOrNull()
-    }
+    fun saveLastMmprojUri(context: Context, uri: Uri) { persistUri(context, uri); context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(KEY_LAST_MMPROJ_URI, uri.toString()).apply() }
+    fun getLastMmprojUri(context: Context): Uri? = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LAST_MMPROJ_URI, null)?.let { runCatching { Uri.parse(it) }.getOrNull() }
+    fun clearLastMmprojUri(context: Context) { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().remove(KEY_LAST_MMPROJ_URI).apply() }
 
-    fun clearLastModelUri(context: Context) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .remove(KEY_LAST_URI)
-            .apply()
-    }
+    private fun persistUri(context: Context, uri: Uri) { runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
+
+    fun copyImageToInternalStorage(context: Context, uri: Uri): String? = runCatching {
+        val dir = File(context.filesDir, "chat_images").apply { if (!exists()) mkdirs() }
+        val dest = File(dir, "img_${System.currentTimeMillis()}.jpg")
+        context.contentResolver.openInputStream(uri)?.use { input -> FileOutputStream(dest).use { input.copyTo(it) } }
+        if (dest.exists() && dest.length() > 0) dest.absolutePath else null
+    }.getOrNull()
 
     private fun openAllFilesAccessSettings(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        val pkgIntent = Intent(
-            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-            Uri.parse("package:${context.packageName}")
-        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-
-        val opened = runCatching {
-            context.startActivity(pkgIntent)
-            true
-        }.getOrDefault(false)
-
-        if (!opened) {
-            runCatching {
-                val fallback = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(fallback)
-            }
+        val pkgIntent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (!runCatching { context.startActivity(pkgIntent); true }.getOrDefault(false)) {
+            runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
         }
     }
 
-    private fun findDirectFile(
-        context: Context,
-        uri: Uri,
-        displayName: String?,
-        dataColumnPath: String?
-    ): File? {
+    private fun findDirectFile(context: Context, uri: Uri, displayName: String?, dataPath: String?): File? {
         val extDir = Environment.getExternalStorageDirectory()
-        val candidates = LinkedHashSet<File>()
-
-        if (!dataColumnPath.isNullOrBlank() && dataColumnPath.startsWith("/")) {
-            candidates.add(File(dataColumnPath))
-        }
-
-        if ("file".equals(uri.scheme, ignoreCase = true) && !uri.path.isNullOrBlank()) {
-            candidates.add(File(uri.path!!))
-        }
-
-        try {
+        val list = LinkedHashSet<File>()
+        if (!dataPath.isNullOrBlank() && dataPath.startsWith("/")) list.add(File(dataPath))
+        if ("file".equals(uri.scheme, true) && !uri.path.isNullOrBlank()) list.add(File(uri.path!!))
+        runCatching {
             if (DocumentsContract.isDocumentUri(context, uri)) {
                 val docId = DocumentsContract.getDocumentId(uri)
-                if (docId.startsWith("raw:")) {
-                    candidates.add(File(docId.removePrefix("raw:")))
-                } else if (uri.authority == "com.android.externalstorage.documents") {
+                if (docId.startsWith("raw:")) list.add(File(docId.removePrefix("raw:")))
+                else if (uri.authority == "com.android.externalstorage.documents") {
                     val parts = docId.split(":")
-                    if (parts.size == 2 && parts[0].equals("primary", ignoreCase = true)) {
-                        candidates.add(File(extDir, parts[1]))
-                    }
+                    if (parts.size == 2 && parts[0].equals("primary", true)) list.add(File(extDir, parts[1]))
                 }
             }
-        } catch (_: Exception) {
         }
-
         val rawPath = uri.path.orEmpty()
-        if (rawPath.contains("/storage/emulated/")) {
-            val idx = rawPath.indexOf("/storage/emulated/")
-            candidates.add(File(rawPath.substring(idx)))
+        if (rawPath.contains("/storage/emulated/")) list.add(File(rawPath.substring(rawPath.indexOf("/storage/emulated/"))))
+        if (rawPath.startsWith("/external_files/")) list.add(File(extDir, rawPath.removePrefix("/external_files/")))
+        val clean = displayName?.substringAfterLast('/')?.trim().orEmpty()
+        if (clean.isNotEmpty()) {
+            list.add(File(extDir, "AI_Models/$clean"))
+            list.add(File(extDir, "Download/$clean"))
+            list.add(File(extDir, clean))
         }
-        if (rawPath.startsWith("/external_files/")) {
-            candidates.add(File(extDir, rawPath.removePrefix("/external_files/")))
-        }
-
-        val cleanName = displayName?.substringAfterLast('/')?.trim().orEmpty()
-        if (cleanName.isNotEmpty()) {
-            candidates.add(File(extDir, "AI_Models/$cleanName"))
-            candidates.add(File(extDir, "Download/$cleanName"))
-            candidates.add(File(extDir, cleanName))
-        }
-
-        return candidates.firstOrNull { it.exists() && it.isFile }
-    }
-
-    fun resolveDirectPath(context: Context, uri: Uri): String? {
-        val f = findDirectFile(context, uri, uri.lastPathSegment, null)
-        return if (f != null && f.canRead()) f.absolutePath else null
+        return list.firstOrNull { it.exists() && it.isFile }
     }
 
     fun openModelDescriptor(context: Context, uri: Uri): OpenedModelHandle? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
             openAllFilesAccessSettings(context)
-            return OpenedModelHandle(
-                displayName = uri.lastPathSegment ?: "model.gguf",
-                sizeFormatted = "",
-                nativePath = "",
-                pfd = null,
-                diagnosticError = "فعّل خيار (السماح بالوصول لإدارة جميع الملفات) من الشاشة التي فتحت الآن، ثم ارجع واختر النموذج."
-            )
+            return OpenedModelHandle(uri.lastPathSegment ?: "model.gguf", "", "", null, "فعّل خيار (السماح بالوصول لإدارة جميع الملفات) من الشاشة التي فتحت الآن، ثم ارجع واختر الملف.")
         }
-
-        val resolver = context.contentResolver
-        var displayName = uri.lastPathSegment ?: "model.gguf"
-        var sizeBytes = -1L
-        var dataColumnPath: String? = null
-
+        var name = uri.lastPathSegment ?: "model.gguf"
+        var size = -1L
+        var dataPath: String? = null
         runCatching {
-            resolver.query(uri, null, null, null, null)?.use { cursor ->
-                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                val dataIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
-                if (cursor.moveToFirst()) {
-                    if (nameIdx != -1) displayName = cursor.getString(nameIdx) ?: displayName
-                    if (sizeIdx != -1) sizeBytes = cursor.getLong(sizeIdx)
-                    if (dataIdx != -1) dataColumnPath = cursor.getString(dataIdx)
+            context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                val dIdx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                if (c.moveToFirst()) {
+                    if (nIdx != -1) name = c.getString(nIdx) ?: name
+                    if (sIdx != -1) size = c.getLong(sIdx)
+                    if (dIdx != -1) dataPath = c.getString(dIdx)
                 }
             }
         }
-
-        val directFile = findDirectFile(context, uri, displayName, dataColumnPath)
-        if (directFile != null) {
-            if (sizeBytes <= 0) sizeBytes = directFile.length()
-            return OpenedModelHandle(
-                displayName = directFile.name,
-                sizeFormatted = formatSize(sizeBytes),
-                nativePath = directFile.absolutePath,
-                pfd = null
-            )
+        val direct = findDirectFile(context, uri, name, dataPath)
+        if (direct != null) {
+            if (size <= 0) size = direct.length()
+            return OpenedModelHandle(direct.name, formatSize(size), direct.absolutePath, null)
         }
-
-        val pfd = resolver.openFileDescriptor(uri, "r") ?: return null
-        return OpenedModelHandle(
-            displayName = displayName,
-            sizeFormatted = formatSize(sizeBytes),
-            nativePath = "/proc/self/fd/${pfd.fd}",
-            pfd = pfd
-        )
+        val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
+        return OpenedModelHandle(name, formatSize(size), "/proc/self/fd/${pfd.fd}", pfd)
     }
 
     private fun formatSize(bytes: Long): String {
         if (bytes <= 0) return "حجم غير معروف"
         val gb = bytes / (1024.0 * 1024.0 * 1024.0)
-        if (gb >= 1.0) return String.format(Locale.US, "%.2f GB", gb)
-        val mb = bytes / (1024.0 * 1024.0)
-        return String.format(Locale.US, "%.1f MB", mb)
+        return if (gb >= 1.0) String.format(Locale.US, "%.2f GB", gb) else String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
     }
 }

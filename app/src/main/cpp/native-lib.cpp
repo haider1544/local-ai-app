@@ -10,9 +10,8 @@
 #include <cstring>
 #include <android/log.h>
 #include "llama.h"
-
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "LocalAI_Native", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "LocalAI_Native", __VA_ARGS__)
+#include "mtmd.h"
+#include "mtmd-helper.h"
 
 namespace {
     std::mutex g_mutex;
@@ -20,6 +19,7 @@ namespace {
     std::once_flag g_backend_init_flag;
     llama_model* g_model = nullptr;
     llama_context* g_ctx = nullptr;
+    mtmd_context* g_mtmd = nullptr;
     std::atomic<bool> g_stop_requested{false};
     int g_threads = 7;
     std::string g_last_error = "لا يوجد خطأ مسجل";
@@ -28,26 +28,21 @@ namespace {
     void set_last_error(const std::string& msg) {
         std::lock_guard<std::mutex> lock(g_log_mutex);
         g_last_error = msg;
-        LOGE("%s", msg.c_str());
     }
 
     std::string get_recent_logs() {
         std::lock_guard<std::mutex> lock(g_log_mutex);
-        if (g_llama_logs.size() > 350) {
-            return g_llama_logs.substr(g_llama_logs.size() - 350);
-        }
-        return g_llama_logs;
+        return g_llama_logs.size() > 350 ? g_llama_logs.substr(g_llama_logs.size() - 350) : g_llama_logs;
+    }
+
+    void free_vision_locked() {
+        if (g_mtmd != nullptr) { mtmd_free(g_mtmd); g_mtmd = nullptr; }
     }
 
     void free_loaded_locked() {
-        if (g_ctx != nullptr) {
-            llama_free(g_ctx);
-            g_ctx = nullptr;
-        }
-        if (g_model != nullptr) {
-            llama_model_free(g_model);
-            g_model = nullptr;
-        }
+        free_vision_locked();
+        if (g_ctx != nullptr) { llama_free(g_ctx); g_ctx = nullptr; }
+        if (g_model != nullptr) { llama_model_free(g_model); g_model = nullptr; }
     }
 
     size_t utf8_char_len(unsigned char lead) {
@@ -62,26 +57,14 @@ namespace {
         std::string valid;
         size_t i = 0;
         while (i < buffer.size()) {
-            unsigned char c = static_cast<unsigned char>(buffer[i]);
-            size_t len = utf8_char_len(c);
-            if (len == 0) {
-                i += 1;
-                continue;
-            }
-            if (i + len > buffer.size()) {
-                break;
-            }
+            size_t len = utf8_char_len(static_cast<unsigned char>(buffer[i]));
+            if (len == 0) { i += 1; continue; }
+            if (i + len > buffer.size()) break;
             bool ok = true;
             for (size_t j = 1; j < len; ++j) {
-                if ((static_cast<unsigned char>(buffer[i + j]) & 0xC0) != 0x80) {
-                    ok = false;
-                    break;
-                }
+                if ((static_cast<unsigned char>(buffer[i + j]) & 0xC0) != 0x80) { ok = false; break; }
             }
-            if (!ok) {
-                i += 1;
-                continue;
-            }
+            if (!ok) { i += 1; continue; }
             valid.append(buffer, i, len);
             i += len;
         }
@@ -93,10 +76,7 @@ namespace {
         const char* markers[] = {"<|im_end|>", "<|eot_id|>", "<end_of_turn>", "</s>"};
         for (const char* marker : markers) {
             size_t pos = text.find(marker);
-            if (pos != std::string::npos) {
-                text.erase(pos);
-                hit_stop = true;
-            }
+            if (pos != std::string::npos) { text.erase(pos); hit_stop = true; }
         }
     }
 
@@ -112,113 +92,97 @@ namespace {
         g_ctx = llama_init_from_model(g_model, cparams);
         return g_ctx != nullptr;
     }
+
+    bool check_gguf_header(const std::string& path, std::string& err_out) {
+        FILE* fp = std::fopen(path.c_str(), "rb");
+        if (!fp) { err_out = "تعذر فتح الملف [" + path + "] السبب: " + std::strerror(errno); return false; }
+        char magic[5] = {0};
+        size_t rb = std::fread(magic, 1, 4, fp);
+        std::fclose(fp);
+        if (rb != 4 || std::string(magic, 4) != "GGUF") { err_out = "ترويسة الملف ليست GGUF صالحة"; return false; }
+        return true;
+    }
 }
 
-extern "C"
-JNIEXPORT jstring JNICALL
-Java_com_example_localai_NativeEngine_getLastError(
-        JNIEnv* env,
-        jobject /* thiz */) {
+extern "C" JNIEXPORT jstring JNICALL Java_com_example_localai_NativeEngine_getLastError(JNIEnv* env, jobject) {
     std::lock_guard<std::mutex> lock(g_log_mutex);
     return env->NewStringUTF(g_last_error.c_str());
 }
 
-extern "C"
-JNIEXPORT jboolean JNICALL
-Java_com_example_localai_NativeEngine_loadModel(
-        JNIEnv* env,
-        jobject /* thiz */,
-        jstring modelPath,
-        jint threads) {
+extern "C" JNIEXPORT jboolean JNICALL Java_com_example_localai_NativeEngine_loadModel(JNIEnv* env, jobject, jstring modelPath, jint threads) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::call_once(g_backend_init_flag, []() {
-        llama_log_set([](enum ggml_log_level level, const char* text, void* /* user_data */) {
-            if (!text) return;
-            if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN) {
+        llama_log_set([](enum ggml_log_level level, const char* text, void*) {
+            if (text && (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN)) {
                 std::lock_guard<std::mutex> llock(g_log_mutex);
-                if (g_llama_logs.size() < 2000) {
-                    g_llama_logs += text;
-                }
+                if (g_llama_logs.size() < 2000) g_llama_logs += text;
             }
         }, nullptr);
         llama_backend_init();
     });
-
-    {
-        std::lock_guard<std::mutex> llock(g_log_mutex);
-        g_llama_logs.clear();
-        g_last_error.clear();
-    }
-
+    { std::lock_guard<std::mutex> llock(g_log_mutex); g_llama_logs.clear(); g_last_error.clear(); }
     free_loaded_locked();
 
     const char* path_c = env->GetStringUTFChars(modelPath, nullptr);
-    if (!path_c) {
-        set_last_error("المسار فارغ (null path)");
-        return JNI_FALSE;
-    }
+    if (!path_c) { set_last_error("المسار فارغ"); return JNI_FALSE; }
     std::string path(path_c);
     env->ReleaseStringUTFChars(modelPath, path_c);
 
-    FILE* fp = std::fopen(path.c_str(), "rb");
-    if (!fp) {
-        set_last_error("تعذر فتح الملف [" + path + "] السبب: " + std::strerror(errno));
-        return JNI_FALSE;
-    }
-    char magic[5] = {0};
-    size_t read_bytes = std::fread(magic, 1, 4, fp);
-    std::fclose(fp);
-    if (read_bytes != 4 || std::string(magic, 4) != "GGUF") {
-        set_last_error("ترويسة الملف ليست GGUF صالحة في [" + path + "]");
-        return JNI_FALSE;
-    }
+    std::string header_err;
+    if (!check_gguf_header(path, header_err)) { set_last_error(header_err); return JNI_FALSE; }
 
     g_threads = (threads > 0) ? threads : 7;
     g_stop_requested.store(false);
-    LOGI("Loading GGUF model from: %s (threads=%d)", path.c_str(), g_threads);
+    g_model = llama_model_load_from_file(path.c_str(), llama_model_default_params());
+    if (!g_model) { set_last_error("فشل قراءة الأوزان | " + get_recent_logs()); return JNI_FALSE; }
 
-    llama_model_params mparams = llama_model_default_params();
-    g_model = llama_model_load_from_file(path.c_str(), mparams);
-
-    if (!g_model) {
-        std::string logs = get_recent_logs();
-        set_last_error("فشل المحرك في قراءة الأوزان" + (logs.empty() ? "" : " | " + logs));
-        return JNI_FALSE;
-    }
-
-    if (try_create_context_locked(1024, 512, g_threads) ||
-        try_create_context_locked(512, 256, g_threads)) {
-        LOGI("Model loaded successfully");
+    if (try_create_context_locked(4096, 512, g_threads) || try_create_context_locked(2048, 512, g_threads) || try_create_context_locked(1024, 256, g_threads)) {
         return JNI_TRUE;
     }
-
-    std::string logs = get_recent_logs();
-    set_last_error("فشل حجز ذاكرة السياق" + (logs.empty() ? "" : " | " + logs));
+    set_last_error("فشل حجز ذاكرة السياق | " + get_recent_logs());
     free_loaded_locked();
     return JNI_FALSE;
 }
 
-extern "C"
-JNIEXPORT jstring JNICALL
-Java_com_example_localai_NativeEngine_generateReplyStream(
-        JNIEnv* env,
-        jobject /* thiz */,
-        jstring formattedPrompt,
-        jint threads,
-        jint maxTokens,
-        jfloat temperature,
-        jobject callback) {
+extern "C" JNIEXPORT jboolean JNICALL Java_com_example_localai_NativeEngine_loadVisionProjector(JNIEnv* env, jobject, jstring mmprojPath, jint threads) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_model || !g_ctx) {
-        return env->NewStringUTF("خطأ: لم يتم تحميل أي نموذج بعد.");
-    }
+    if (!g_model) { set_last_error("حمّل النموذج الأساسي أولاً."); return JNI_FALSE; }
+    free_vision_locked();
+    const char* path_c = env->GetStringUTFChars(mmprojPath, nullptr);
+    if (!path_c) return JNI_FALSE;
+    std::string path(path_c);
+    env->ReleaseStringUTFChars(mmprojPath, path_c);
 
+    std::string header_err;
+    if (!check_gguf_header(path, header_err)) { set_last_error(header_err); return JNI_FALSE; }
+
+    mtmd_context_params vp = mtmd_context_params_default();
+    vp.use_gpu = false;
+    vp.print_timings = false;
+    vp.n_threads = (threads > 0) ? threads : g_threads;
+    g_mtmd = mtmd_init_from_file(path.c_str(), g_model, vp);
+    if (!g_mtmd) { set_last_error("فشل تهيئة ملف mmproj | " + get_recent_logs()); return JNI_FALSE; }
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_example_localai_NativeEngine_unloadVisionProjector(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    free_vision_locked();
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_example_localai_NativeEngine_generateReplyStream(JNIEnv* env, jobject, jstring formattedPrompt, jstring imagePath, jint threads, jint maxTokens, jfloat temperature, jobject callback) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_model || !g_ctx) return env->NewStringUTF("خطأ: لم يتم تحميل أي نموذج بعد.");
     const char* prompt_c = env->GetStringUTFChars(formattedPrompt, nullptr);
-    if (!prompt_c) {
-        return env->NewStringUTF("");
-    }
+    if (!prompt_c) return env->NewStringUTF("");
     std::string prompt(prompt_c);
     env->ReleaseStringUTFChars(formattedPrompt, prompt_c);
+
+    std::string img_path;
+    if (imagePath != nullptr) {
+        const char* ic = env->GetStringUTFChars(imagePath, nullptr);
+        if (ic) { img_path = ic; env->ReleaseStringUTFChars(imagePath, ic); }
+    }
 
     g_stop_requested.store(false);
     int active_threads = (threads > 0) ? threads : g_threads;
@@ -227,137 +191,97 @@ Java_com_example_localai_NativeEngine_generateReplyStream(
 
     jclass cb_class = callback ? env->GetObjectClass(callback) : nullptr;
     jmethodID on_token_mid = cb_class ? env->GetMethodID(cb_class, "onToken", "(Ljava/lang/String;)V") : nullptr;
-
     const llama_vocab* vocab = llama_model_get_vocab(g_model);
-    if (!vocab) {
-        return env->NewStringUTF("تعذر قراءة قاموس النموذج.");
-    }
+    if (!vocab) return env->NewStringUTF("تعذر قراءة قاموس النموذج.");
 
     const int n_ctx = static_cast<int>(llama_n_ctx(g_ctx));
-    std::vector<llama_token> tokens(prompt.size() + 32);
-    int n_prompt_tokens = llama_tokenize(
-            vocab,
-            prompt.c_str(),
-            static_cast<int32_t>(prompt.size()),
-            tokens.data(),
-            static_cast<int32_t>(tokens.size()),
-            true,
-            true
-    );
-    if (n_prompt_tokens < 0) {
-        tokens.resize(-n_prompt_tokens);
-        n_prompt_tokens = llama_tokenize(
-                vocab,
-                prompt.c_str(),
-                static_cast<int32_t>(prompt.size()),
-                tokens.data(),
-                static_cast<int32_t>(tokens.size()),
-                true,
-                true
-        );
-    }
-    if (n_prompt_tokens <= 0) {
-        return env->NewStringUTF("تعذر تحليل النص المدخل.");
-    }
-    tokens.resize(n_prompt_tokens);
-
-    int max_prompt = n_ctx - 64;
-    if (n_prompt_tokens > max_prompt && max_prompt > 0) {
-        tokens.erase(tokens.begin(), tokens.begin() + (n_prompt_tokens - max_prompt));
-        n_prompt_tokens = static_cast<int>(tokens.size());
-    }
-
     const int batch_cap = std::max(1, static_cast<int>(llama_n_batch(g_ctx)));
-    for (int i = 0; i < n_prompt_tokens; i += batch_cap) {
-        if (g_stop_requested.load()) {
-            return env->NewStringUTF("");
+    int n_prompt_tokens = 0;
+
+    if (!img_path.empty()) {
+        if (!g_mtmd) return env->NewStringUTF("خطأ: لتحليل الصور اختر ملف الرؤية (mmproj-*.gguf) أولاً من الإعدادات.");
+        const char* marker = mtmd_default_marker();
+        size_t pos = prompt.find("<__image__>");
+        if (pos != std::string::npos) prompt.replace(pos, 11, marker);
+        else prompt = std::string(marker) + "\n" + prompt;
+
+        mtmd_bitmap* bmp = mtmd_helper_bitmap_init_from_file(g_mtmd, img_path.c_str());
+        if (!bmp) return env->NewStringUTF("تعذر قراءة ملف الصورة.");
+        mtmd_input_chunks* chunks = mtmd_input_chunks_init();
+        mtmd_input_text in_text{ prompt.c_str(), true, true };
+        const mtmd_bitmap* bitmaps[1] = { bmp };
+        int32_t tr = mtmd_tokenize(g_mtmd, chunks, &in_text, bitmaps, 1);
+        mtmd_bitmap_free(bmp);
+        if (tr != 0) { mtmd_input_chunks_free(chunks); return env->NewStringUTF("فشل ترميز الصورة."); }
+        llama_pos new_past = 0;
+        int32_t er = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, batch_cap, true, &new_past);
+        mtmd_input_chunks_free(chunks);
+        if (er != 0) return env->NewStringUTF("فشل معالجة الصورة (تأكد أن ملف mmproj يطابق النموذج).");
+        n_prompt_tokens = static_cast<int>(new_past);
+    } else {
+        std::vector<llama_token> tokens(prompt.size() + 32);
+        n_prompt_tokens = llama_tokenize(vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()), tokens.data(), static_cast<int32_t>(tokens.size()), true, true);
+        if (n_prompt_tokens < 0) {
+            tokens.resize(-n_prompt_tokens);
+            n_prompt_tokens = llama_tokenize(vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()), tokens.data(), static_cast<int32_t>(tokens.size()), true, true);
         }
-        int chunk = std::min(batch_cap, n_prompt_tokens - i);
-        llama_batch batch = llama_batch_get_one(tokens.data() + i, chunk);
-        if (llama_decode(g_ctx, batch) != 0) {
-            return env->NewStringUTF("حدث خطأ أثناء معالجة المدخلات في المحرك.");
+        if (n_prompt_tokens <= 0) return env->NewStringUTF("تعذر تحليل النص المدخل.");
+        tokens.resize(n_prompt_tokens);
+        int max_prompt = n_ctx - 64;
+        if (n_prompt_tokens > max_prompt && max_prompt > 0) {
+            tokens.erase(tokens.begin(), tokens.begin() + (n_prompt_tokens - max_prompt));
+            n_prompt_tokens = static_cast<int>(tokens.size());
+        }
+        for (int i = 0; i < n_prompt_tokens; i += batch_cap) {
+            if (g_stop_requested.load()) return env->NewStringUTF("");
+            int chunk = std::min(batch_cap, n_prompt_tokens - i);
+            if (llama_decode(g_ctx, llama_batch_get_one(tokens.data() + i, chunk)) != 0) return env->NewStringUTF("خطأ أثناء معالجة المدخلات.");
         }
     }
 
-    llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
-    llama_sampler* smpl = llama_sampler_chain_init(sparams);
-    if (temperature <= 0.05f) {
-        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
-    } else {
+    llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    if (temperature <= 0.05f) llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+    else {
         llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
         llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.9f, 1));
         llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
         llama_sampler_chain_add(smpl, llama_sampler_init_dist(std::random_device{}()));
     }
 
-    std::string full_output;
-    std::string utf8_pending;
+    std::string full_output, utf8_pending;
     int limit = std::min(maxTokens > 0 ? maxTokens : 512, n_ctx - n_prompt_tokens - 4);
-
     for (int step = 0; step < limit; ++step) {
         if (g_stop_requested.load()) break;
-
         llama_token next_id = llama_sampler_sample(smpl, g_ctx, -1);
-        if (llama_vocab_is_eog(vocab, next_id)) {
-            break;
-        }
-
-        char piece_buf[256];
-        int piece_len = llama_token_to_piece(vocab, next_id, piece_buf, sizeof(piece_buf), 0, false);
-        if (piece_len > 0) {
-            utf8_pending.append(piece_buf, piece_len);
+        if (llama_vocab_is_eog(vocab, next_id)) break;
+        char buf[256];
+        int plen = llama_token_to_piece(vocab, next_id, buf, sizeof(buf), 0, false);
+        if (plen > 0) {
+            utf8_pending.append(buf, plen);
             std::string ready = extract_valid_utf8(utf8_pending);
             if (!ready.empty()) {
                 full_output += ready;
-                bool hit_stop = false;
-                trim_stop_markers(full_output, hit_stop);
-                if (hit_stop) break;
-
+                bool hit = false;
+                trim_stop_markers(full_output, hit);
+                if (hit) break;
                 if (callback && on_token_mid) {
-                    jstring jpiece = env->NewStringUTF(ready.c_str());
-                    env->CallVoidMethod(callback, on_token_mid, jpiece);
-                    env->DeleteLocalRef(jpiece);
+                    jstring jp = env->NewStringUTF(ready.c_str());
+                    env->CallVoidMethod(callback, on_token_mid, jp);
+                    env->DeleteLocalRef(jp);
                 }
             }
         }
-
-        llama_batch next_batch = llama_batch_get_one(&next_id, 1);
-        if (llama_decode(g_ctx, next_batch) != 0) {
-            break;
-        }
+        if (llama_decode(g_ctx, llama_batch_get_one(&next_id, 1)) != 0) break;
     }
-
     llama_sampler_free(smpl);
     return env->NewStringUTF(full_output.c_str());
 }
 
-extern "C"
-JNIEXPORT jstring JNICALL
-Java_com_example_localai_NativeEngine_generateReply(
-        JNIEnv* env,
-        jobject thiz,
-        jstring prompt,
-        jstring /* imagePath */,
-        jint threads,
-        jint maxTokens) {
-    return Java_com_example_localai_NativeEngine_generateReplyStream(
-            env, thiz, prompt, threads, maxTokens, 0.7f, nullptr
-    );
+extern "C" JNIEXPORT jstring JNICALL Java_com_example_localai_NativeEngine_generateReply(JNIEnv* env, jobject thiz, jstring prompt, jstring imagePath, jint threads, jint maxTokens) {
+    return Java_com_example_localai_NativeEngine_generateReplyStream(env, thiz, prompt, imagePath, threads, maxTokens, 0.7f, nullptr);
 }
-
-extern "C"
-JNIEXPORT void JNICALL
-Java_com_example_localai_NativeEngine_stopGeneration(
-        JNIEnv* /* env */,
-        jobject /* thiz */) {
-    g_stop_requested.store(true);
-}
-
-extern "C"
-JNIEXPORT void JNICALL
-Java_com_example_localai_NativeEngine_unloadModel(
-        JNIEnv* /* env */,
-        jobject /* thiz */) {
+extern "C" JNIEXPORT void JNICALL Java_com_example_localai_NativeEngine_stopGeneration(JNIEnv*, jobject) { g_stop_requested.store(true); }
+extern "C" JNIEXPORT void JNICALL Java_com_example_localai_NativeEngine_unloadModel(JNIEnv*, jobject) {
     g_stop_requested.store(true);
     std::lock_guard<std::mutex> lock(g_mutex);
     free_loaded_locked();
