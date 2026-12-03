@@ -3,11 +3,13 @@ package com.example.localai
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import java.io.File
 import java.util.Locale
 
@@ -48,6 +50,27 @@ object ModelStorageHelper {
             .edit()
             .remove(KEY_LAST_URI)
             .apply()
+    }
+
+    private fun openAllFilesAccessSettings(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val pkgIntent = Intent(
+            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            Uri.parse("package:${context.packageName}")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+        val opened = runCatching {
+            context.startActivity(pkgIntent)
+            true
+        }.getOrDefault(false)
+
+        if (!opened) {
+            runCatching {
+                val fallback = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(fallback)
+            }
+        }
     }
 
     private fun findDirectFile(
@@ -107,6 +130,17 @@ object ModelStorageHelper {
     }
 
     fun openModelDescriptor(context: Context, uri: Uri): OpenedModelHandle? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            openAllFilesAccessSettings(context)
+            return OpenedModelHandle(
+                displayName = uri.lastPathSegment ?: "model.gguf",
+                sizeFormatted = "",
+                nativePath = "",
+                pfd = null,
+                diagnosticError = "فعّل خيار (السماح بالوصول لإدارة جميع الملفات) من الشاشة التي فتحت الآن، ثم ارجع واختر النموذج."
+            )
+        }
+
         val resolver = context.contentResolver
         var displayName = uri.lastPathSegment ?: "model.gguf"
         var sizeBytes = -1L
@@ -128,15 +162,6 @@ object ModelStorageHelper {
         val directFile = findDirectFile(context, uri, displayName, dataColumnPath)
         if (directFile != null) {
             if (sizeBytes <= 0) sizeBytes = directFile.length()
-            if (!directFile.canRead()) {
-                return OpenedModelHandle(
-                    displayName = directFile.name,
-                    sizeFormatted = formatSize(sizeBytes),
-                    nativePath = directFile.absolutePath,
-                    pfd = null,
-                    diagnosticError = "تم العثور على الملف [${directFile.absolutePath}] لكن صلاحية الوصول مرفوضة. فعّل (الوصول إلى جميع الملفات) لتطبيق Local AI من إعدادات الهاتف."
-                )
-            }
             return OpenedModelHandle(
                 displayName = directFile.name,
                 sizeFormatted = formatSize(sizeBytes),
