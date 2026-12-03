@@ -26,7 +26,7 @@ namespace {
             g_ctx = nullptr;
         }
         if (g_model != nullptr) {
-            llama_free_model(g_model);
+            llama_model_free(g_model);
             g_model = nullptr;
         }
     }
@@ -70,8 +70,19 @@ namespace {
         return valid;
     }
 
-    llama_token sample_token(llama_context* ctx, llama_model* model, int batch_idx, float temp, std::mt19937& rng) {
-        const int n_vocab = llama_n_vocab(model);
+    void trim_stop_markers(std::string& text, bool& hit_stop) {
+        const char* markers[] = {"<|im_end|>", "<|eot_id|>", "<end_of_turn>", "</s>"};
+        for (const char* marker : markers) {
+            size_t pos = text.find(marker);
+            if (pos != std::string::npos) {
+                text.erase(pos);
+                hit_stop = true;
+            }
+        }
+    }
+
+    llama_token sample_token(llama_context* ctx, const llama_vocab* vocab, int batch_idx, float temp, std::mt19937& rng) {
+        const int n_vocab = llama_vocab_n_tokens(vocab);
         const float* logits = llama_get_logits_ith(ctx, batch_idx);
         if (n_vocab <= 0 || !logits) {
             return 0;
@@ -121,9 +132,10 @@ namespace {
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = n_ctx;
         cparams.n_batch = n_batch;
+        cparams.n_ubatch = n_batch;
         cparams.n_threads = threads;
         cparams.n_threads_batch = threads;
-        g_ctx = llama_new_context_with_model(g_model, cparams);
+        g_ctx = llama_init_from_model(g_model, cparams);
         return g_ctx != nullptr;
     }
 }
@@ -149,31 +161,24 @@ Java_com_example_localai_NativeEngine_loadModel(
     g_stop_requested.store(false);
     LOGI("Loading GGUF model from: %s (threads=%d)", path, g_threads);
 
-    bool mmap_modes[] = {true, false};
-    for (bool use_mmap : mmap_modes) {
-        llama_model_params mparams = llama_model_default_params();
-        mparams.use_mmap = use_mmap;
-        mparams.use_mlock = false;
+    llama_model_params mparams = llama_model_default_params();
+    g_model = llama_model_load_from_file(path, mparams);
+    env->ReleaseStringUTFChars(modelPath, path);
 
-        g_model = llama_load_model_from_file(path, mparams);
-        if (!g_model) {
-            LOGE("llama_load_model_from_file failed with use_mmap=%d", use_mmap ? 1 : 0);
-            continue;
-        }
-
-        if (try_create_context_locked(1024, 128, g_threads) ||
-            try_create_context_locked(512, 64, g_threads)) {
-            env->ReleaseStringUTFChars(modelPath, path);
-            LOGI("Model loaded successfully (use_mmap=%d)", use_mmap ? 1 : 0);
-            return JNI_TRUE;
-        }
-
-        LOGE("Context creation failed for model (use_mmap=%d)", use_mmap ? 1 : 0);
-        free_loaded_locked();
+    if (!g_model) {
+        LOGE("llama_model_load_from_file failed");
+        return JNI_FALSE;
     }
 
-    env->ReleaseStringUTFChars(modelPath, path);
-    LOGE("All attempts to load model failed");
+    if (try_create_context_locked(2048, 256, g_threads) ||
+        try_create_context_locked(1024, 128, g_threads) ||
+        try_create_context_locked(512, 64, g_threads)) {
+        LOGI("Model loaded successfully");
+        return JNI_TRUE;
+    }
+
+    LOGE("Context creation failed");
+    free_loaded_locked();
     return JNI_FALSE;
 }
 
@@ -202,15 +207,20 @@ Java_com_example_localai_NativeEngine_generateReplyStream(
     g_stop_requested.store(false);
     int active_threads = (threads > 0) ? threads : g_threads;
     llama_set_n_threads(g_ctx, active_threads, active_threads);
-    llama_kv_cache_clear(g_ctx);
+    llama_memory_clear(llama_get_memory(g_ctx), true);
 
     jclass cb_class = callback ? env->GetObjectClass(callback) : nullptr;
     jmethodID on_token_mid = cb_class ? env->GetMethodID(cb_class, "onToken", "(Ljava/lang/String;)V") : nullptr;
 
+    const llama_vocab* vocab = llama_model_get_vocab(g_model);
+    if (!vocab) {
+        return env->NewStringUTF("تعذر قراءة قاموس النموذج.");
+    }
+
     const int n_ctx = static_cast<int>(llama_n_ctx(g_ctx));
     std::vector<llama_token> tokens(prompt.size() + 32);
     int n_prompt_tokens = llama_tokenize(
-            g_model,
+            vocab,
             prompt.c_str(),
             static_cast<int32_t>(prompt.size()),
             tokens.data(),
@@ -221,7 +231,7 @@ Java_com_example_localai_NativeEngine_generateReplyStream(
     if (n_prompt_tokens < 0) {
         tokens.resize(-n_prompt_tokens);
         n_prompt_tokens = llama_tokenize(
-                g_model,
+                vocab,
                 prompt.c_str(),
                 static_cast<int32_t>(prompt.size()),
                 tokens.data(),
@@ -274,23 +284,22 @@ Java_com_example_localai_NativeEngine_generateReplyStream(
     for (int step = 0; step < limit; ++step) {
         if (g_stop_requested.load()) break;
 
-        llama_token next_id = sample_token(g_ctx, g_model, last_logits_idx, temperature, rng);
-        if (llama_token_is_eog(g_model, next_id)) {
+        llama_token next_id = sample_token(g_ctx, vocab, last_logits_idx, temperature, rng);
+        if (llama_vocab_is_eog(vocab, next_id)) {
             break;
         }
 
         char piece_buf[256];
-        int piece_len = llama_token_to_piece(g_model, next_id, piece_buf, sizeof(piece_buf), 0, true);
+        int piece_len = llama_token_to_piece(vocab, next_id, piece_buf, sizeof(piece_buf), 0, false);
         if (piece_len > 0) {
             utf8_pending.append(piece_buf, piece_len);
             std::string ready = extract_valid_utf8(utf8_pending);
             if (!ready.empty()) {
                 full_output += ready;
-                size_t end_pos = full_output.find("<|im_end|>");
-                if (end_pos != std::string::npos) {
-                    full_output.erase(end_pos);
-                    break;
-                }
+                bool hit_stop = false;
+                trim_stop_markers(full_output, hit_stop);
+                if (hit_stop) break;
+
                 if (callback && on_token_mid) {
                     jstring jpiece = env->NewStringUTF(ready.c_str());
                     env->CallVoidMethod(callback, on_token_mid, jpiece);

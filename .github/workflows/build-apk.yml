@@ -31,12 +31,7 @@ jobs:
       - name: Fetch llama.cpp engine
         run: |
           rm -rf app/src/main/cpp/llama.cpp
-          git clone --filter=blob:none --no-checkout https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
-          cd app/src/main/cpp/llama.cpp
-          git fetch --tags --quiet
-          TAG=$(git tag -l "b38*" | sort -V | tail -n 1)
-          echo "Using llama.cpp tag: $TAG"
-          git checkout "$TAG"
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v5
       - name: Build Debug APK
