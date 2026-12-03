@@ -6,6 +6,9 @@
 #include <cmath>
 #include <random>
 #include <algorithm>
+#include <cstdio>
+#include <cerrno>
+#include <cstring>
 #include <android/log.h>
 #include "llama.h"
 
@@ -14,11 +17,28 @@
 
 namespace {
     std::mutex g_mutex;
+    std::mutex g_log_mutex;
     std::once_flag g_backend_init_flag;
     llama_model* g_model = nullptr;
     llama_context* g_ctx = nullptr;
     std::atomic<bool> g_stop_requested{false};
     int g_threads = 4;
+    std::string g_last_error = "لا يوجد خطأ مسجل";
+    std::string g_llama_logs;
+
+    void set_last_error(const std::string& msg) {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        g_last_error = msg;
+        LOGE("%s", msg.c_str());
+    }
+
+    std::string get_recent_logs() {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        if (g_llama_logs.size() > 350) {
+            return g_llama_logs.substr(g_llama_logs.size() - 350);
+        }
+        return g_llama_logs;
+    }
 
     void free_loaded_locked() {
         if (g_ctx != nullptr) {
@@ -141,6 +161,15 @@ namespace {
 }
 
 extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_example_localai_NativeEngine_getLastError(
+        JNIEnv* env,
+        jobject /* thiz */) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    return env->NewStringUTF(g_last_error.c_str());
+}
+
+extern "C"
 JNIEXPORT jboolean JNICALL
 Java_com_example_localai_NativeEngine_loadModel(
         JNIEnv* env,
@@ -149,24 +178,61 @@ Java_com_example_localai_NativeEngine_loadModel(
         jint threads) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::call_once(g_backend_init_flag, []() {
+        llama_log_set([](enum ggml_log_level level, const char* text, void* /* user_data */) {
+            if (!text) return;
+            __android_log_print(
+                level == GGML_LOG_LEVEL_ERROR ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO,
+                "llama.cpp", "%s", text
+            );
+            if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN) {
+                std::lock_guard<std::mutex> llock(g_log_mutex);
+                if (g_llama_logs.size() < 2000) {
+                    g_llama_logs += text;
+                }
+            }
+        }, nullptr);
         llama_backend_init();
     });
 
+    {
+        std::lock_guard<std::mutex> llock(g_log_mutex);
+        g_llama_logs.clear();
+        g_last_error.clear();
+    }
+
     free_loaded_locked();
 
-    const char* path = env->GetStringUTFChars(modelPath, nullptr);
-    if (!path) return JNI_FALSE;
+    const char* path_c = env->GetStringUTFChars(modelPath, nullptr);
+    if (!path_c) {
+        set_last_error("المسار فارغ (null path)");
+        return JNI_FALSE;
+    }
+    std::string path(path_c);
+    env->ReleaseStringUTFChars(modelPath, path_c);
+
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) {
+        set_last_error("تعذر فتح الملف [" + path + "] السبب: " + std::strerror(errno));
+        return JNI_FALSE;
+    }
+    char magic[5] = {0};
+    size_t read_bytes = std::fread(magic, 1, 4, fp);
+    std::fclose(fp);
+    if (read_bytes != 4 || std::string(magic, 4) != "GGUF") {
+        set_last_error("ترويسة الملف ليست GGUF صالحة في [" + path + "]");
+        return JNI_FALSE;
+    }
 
     g_threads = (threads > 0) ? threads : 4;
     g_stop_requested.store(false);
-    LOGI("Loading GGUF model from: %s (threads=%d)", path, g_threads);
+    LOGI("Loading GGUF model from: %s (threads=%d)", path.c_str(), g_threads);
 
     llama_model_params mparams = llama_model_default_params();
-    g_model = llama_model_load_from_file(path, mparams);
-    env->ReleaseStringUTFChars(modelPath, path);
+    g_model = llama_model_load_from_file(path.c_str(), mparams);
 
     if (!g_model) {
-        LOGE("llama_model_load_from_file failed");
+        std::string logs = get_recent_logs();
+        set_last_error("فشل المحرك في قراءة الأوزان من [" + path + "]" + (logs.empty() ? "" : " | " + logs));
         return JNI_FALSE;
     }
 
@@ -177,7 +243,8 @@ Java_com_example_localai_NativeEngine_loadModel(
         return JNI_TRUE;
     }
 
-    LOGE("Context creation failed");
+    std::string logs = get_recent_logs();
+    set_last_error("فشل حجز ذاكرة السياق (RAM غير كافية)" + (logs.empty() ? "" : " | " + logs));
     free_loaded_locked();
     return JNI_FALSE;
 }

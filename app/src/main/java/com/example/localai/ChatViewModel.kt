@@ -90,7 +90,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isModelLoaded = false,
                         isLoadingModel = false,
-                        errorMessage = "فشل تحميل النموذج. تأكد أن الملف بصيغة GGUF صالحة وأن الذاكرة كافية."
+                        errorMessage = "فشل تحميل النموذج: " + NativeEngine.getLastError()
                     )
                 }
             }

@@ -11,6 +11,8 @@ object NativeEngine {
 
     external fun loadModel(modelPath: String, threads: Int): Boolean
 
+    external fun getLastError(): String
+
     external fun generateReplyStream(
         formattedPrompt: String,
         threads: Int,
