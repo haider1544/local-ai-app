@@ -85,7 +85,7 @@ fun VoiceLiveOverlay(
             override fun onError(error: Int) { voiceLevel = 0f; if (phase == "LISTENING") phase = "IDLE" }
             override fun onResults(results: Bundle?) {
                 voiceLevel = 0f
-                val text = results?.getStringArrayList(SpeechRecognizer.EXTRA_RESULTS)?.firstOrNull()?.trim().orEmpty()
+                val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                 if (text.isNotEmpty()) {
                     liveTranscript = text
                     phase = "THINKING"
@@ -95,7 +95,7 @@ fun VoiceLiveOverlay(
                 } else phase = "IDLE"
             }
             override fun onPartialResults(partialResults: Bundle?) {
-                val p = partialResults?.getStringArrayList(SpeechRecognizer.EXTRA_RESULTS)?.firstOrNull()?.trim().orEmpty()
+                val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                 if (p.isNotEmpty()) liveTranscript = p
             }
             override fun onEvent(eventType: Int, params: Bundle?) {}

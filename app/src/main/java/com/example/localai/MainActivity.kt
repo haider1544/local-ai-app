@@ -117,11 +117,11 @@ fun LocalAiAppScreen(vm: ChatViewModel = viewModel()) {
             override fun onError(error: Int) { isInlineListening = false }
             override fun onResults(results: Bundle?) {
                 isInlineListening = false
-                val spoken = results?.getStringArrayList(SpeechRecognizer.EXTRA_RESULTS)?.firstOrNull()?.trim().orEmpty()
+                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                 if (spoken.isNotEmpty()) inputText = if (baseTextBeforeSpeech.isBlank()) spoken else "$baseTextBeforeSpeech $spoken"
             }
             override fun onPartialResults(partialResults: Bundle?) {
-                val p = partialResults?.getStringArrayList(SpeechRecognizer.EXTRA_RESULTS)?.firstOrNull()?.trim().orEmpty()
+                val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                 if (p.isNotEmpty()) inputText = if (baseTextBeforeSpeech.isBlank()) p else "$baseTextBeforeSpeech $p"
             }
             override fun onEvent(eventType: Int, params: Bundle?) {}
