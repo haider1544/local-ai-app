@@ -126,7 +126,7 @@ fun VoiceLiveOverlay(
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) { mainHandler.post { phase = "IDLE" } }
                 })
-                tts.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "voice_live_utterance")
+                VoiceCatalog.speak(context, tts, reply, "voice_live_utterance")
             } else phase = "IDLE"
         }
     }
@@ -154,9 +154,14 @@ fun VoiceLiveOverlay(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
+            var showPicker by remember { mutableStateOf(false) }
+            var currentVoice by remember { mutableStateOf(VoiceCatalog.getSelectedProfile(context)) }
+            if (showPicker) {
+                VoicePickerDialog(tts = tts, ttsReady = ttsReady, onDismiss = { showPicker = false }, onVoiceChanged = { currentVoice = it })
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Surface(shape = RoundedCornerShape(20.dp), color = Color(0xFF1A202C)) {
-                    Text(state.modelName ?: "Voice Live", Modifier.padding(horizontal = 14.dp, vertical = 6.dp), style = MaterialTheme.typography.labelMedium, color = Color(0xFF90CAF9), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Surface(shape = RoundedCornerShape(20.dp), color = Color(0xFF1A202C), modifier = Modifier.clickable { showPicker = true }) {
+                    Text("🎙 ${currentVoice.name} (${currentVoice.group})", Modifier.padding(horizontal = 14.dp, vertical = 6.dp), style = MaterialTheme.typography.labelMedium, color = Color(0xFF90CAF9), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("رد تلقائي", style = MaterialTheme.typography.labelSmall, color = Color(0xFFB0BEC5))
