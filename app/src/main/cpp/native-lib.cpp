@@ -170,7 +170,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_example_localai_NativeEngine_unloadVi
     free_vision_locked();
 }
 
-extern "C" JNIEXPORT jstring JNICALL Java_com_example_localai_NativeEngine_generateReplyStream(JNIEnv* env, jobject, jstring formattedPrompt, jstring imagePath, jint threads, jint maxTokens, jfloat temperature, jobject callback) {
+extern "C" JNIEXPORT jstring JNICALL Java_com_example_localai_NativeEngine_generateReplyStream(JNIEnv* env, jobject, jstring formattedPrompt, jbyteArray imageRgb, jint imgWidth, jint imgHeight, jint threads, jint maxTokens, jfloat temperature, jobject callback) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_model || !g_ctx) return env->NewStringUTF("خطأ: لم يتم تحميل أي نموذج بعد.");
     const char* prompt_c = env->GetStringUTFChars(formattedPrompt, nullptr);
@@ -178,10 +178,13 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_example_localai_NativeEngine_gener
     std::string prompt(prompt_c);
     env->ReleaseStringUTFChars(formattedPrompt, prompt_c);
 
-    std::string img_path;
-    if (imagePath != nullptr) {
-        const char* ic = env->GetStringUTFChars(imagePath, nullptr);
-        if (ic) { img_path = ic; env->ReleaseStringUTFChars(imagePath, ic); }
+    std::vector<unsigned char> rgb_buf;
+    if (imageRgb != nullptr && imgWidth > 0 && imgHeight > 0) {
+        jsize len = env->GetArrayLength(imageRgb);
+        if (len == imgWidth * imgHeight * 3) {
+            rgb_buf.resize(len);
+            env->GetByteArrayRegion(imageRgb, 0, len, reinterpret_cast<jbyte*>(rgb_buf.data()));
+        }
     }
 
     g_stop_requested.store(false);
@@ -198,14 +201,14 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_example_localai_NativeEngine_gener
     const int batch_cap = std::max(1, static_cast<int>(llama_n_batch(g_ctx)));
     int n_prompt_tokens = 0;
 
-    if (!img_path.empty()) {
+    if (!rgb_buf.empty()) {
         if (!g_mtmd) return env->NewStringUTF("خطأ: لتحليل الصور اختر ملف الرؤية (mmproj-*.gguf) أولاً من الإعدادات.");
         const char* marker = mtmd_default_marker();
         size_t pos = prompt.find("<__image__>");
         if (pos != std::string::npos) prompt.replace(pos, 11, marker);
         else prompt = std::string(marker) + "\n" + prompt;
 
-        mtmd_bitmap* bmp = mtmd_helper_bitmap_init_from_file(g_mtmd, img_path.c_str());
+        mtmd_bitmap* bmp = mtmd_bitmap_init(static_cast<uint32_t>(imgWidth), static_cast<uint32_t>(imgHeight), rgb_buf.data());
         if (!bmp) return env->NewStringUTF("تعذر قراءة ملف الصورة.");
         mtmd_input_chunks* chunks = mtmd_input_chunks_init();
         mtmd_input_text in_text{ prompt.c_str(), true, true };
@@ -278,7 +281,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_example_localai_NativeEngine_gener
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_example_localai_NativeEngine_generateReply(JNIEnv* env, jobject thiz, jstring prompt, jstring imagePath, jint threads, jint maxTokens) {
-    return Java_com_example_localai_NativeEngine_generateReplyStream(env, thiz, prompt, imagePath, threads, maxTokens, 0.7f, nullptr);
+    return Java_com_example_localai_NativeEngine_generateReplyStream(env, thiz, prompt, nullptr, 0, 0, threads, maxTokens, 0.7f, nullptr);
 }
 extern "C" JNIEXPORT void JNICALL Java_com_example_localai_NativeEngine_stopGeneration(JNIEnv*, jobject) { g_stop_requested.store(true); }
 extern "C" JNIEXPORT void JNICALL Java_com_example_localai_NativeEngine_unloadModel(JNIEnv*, jobject) {

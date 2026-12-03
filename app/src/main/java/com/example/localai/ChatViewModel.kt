@@ -1,3 +1,4 @@
+import android.graphics.BitmapFactory
 package com.example.localai
 
 import android.app.Application
@@ -122,6 +123,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun decodeRgbImage(path: String?): Triple<ByteArray?, Int, Int> {
+        if (path.isNullOrBlank()) return Triple(null, 0, 0)
+        val bmp = BitmapFactory.decodeFile(path) ?: return Triple(null, 0, 0)
+        val maxDim = 672
+        val scale = if (bmp.width > maxDim || bmp.height > maxDim) maxDim.toFloat() / maxOf(bmp.width, bmp.height) else 1f
+        val scaled = if (scale < 1f) android.graphics.Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
+        val w = scaled.width
+        val h = scaled.height
+        val pixels = IntArray(w * h)
+        scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+        val rgb = ByteArray(w * h * 3)
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            rgb[i * 3] = ((c shr 16) and 0xFF).toByte()
+            rgb[i * 3 + 1] = ((c shr 8) and 0xFF).toByte()
+            rgb[i * 3 + 2] = (c and 0xFF).toByte()
+        }
+        return Triple(rgb, w, h)
+    }
+
     fun sendMessage(userText: String) {
         val trimmed = userText.trim()
         val img = _uiState.value.pendingImagePath
@@ -141,7 +162,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val start = SystemClock.elapsedRealtime()
             var count = 0
             val sb = StringBuilder()
-            val res = NativeEngine.generateReplyStream(prompt, img, snap.threads, snap.maxTokens, snap.temperature) { piece ->
+            val (rgbBytes, imgW, imgH) = decodeRgbImage(img)
+            val res = NativeEngine.generateReplyStream(prompt, rgbBytes, imgW, imgH, snap.threads, snap.maxTokens, snap.temperature) { piece ->
                 count += 1; sb.append(piece)
                 val cur = sb.toString()
                 _uiState.update { s -> s.copy(messages = s.messages.map { if (it.id == aId) it.copy(text = cur) else it }) }
