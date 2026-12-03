@@ -141,6 +141,11 @@ Java_com_example_localai_NativeEngine_loadModel(
     mparams.use_mlock = false;
 
     g_model = llama_load_model_from_file(path, mparams);
+    if (!g_model) {
+        LOGI("Retrying loadModel with use_mmap = false");
+        mparams.use_mmap = false;
+        g_model = llama_load_model_from_file(path, mparams);
+    }
     env->ReleaseStringUTFChars(modelPath, path);
 
     if (!g_model) {
@@ -148,21 +153,24 @@ Java_com_example_localai_NativeEngine_loadModel(
         return JNI_FALSE;
     }
 
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = 2048;
-    cparams.n_batch = 512;
-    cparams.n_threads = g_threads;
-    cparams.n_threads_batch = g_threads;
+    int ctx_sizes[] = {2048, 1024, 512};
+    for (int sz : ctx_sizes) {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = sz;
+        cparams.n_batch = 256;
+        cparams.n_threads = g_threads;
+        cparams.n_threads_batch = g_threads;
 
-    g_ctx = llama_new_context_with_model(g_model, cparams);
-    if (!g_ctx) {
-        LOGE("Failed to create llama context");
-        free_loaded_locked();
-        return JNI_FALSE;
+        g_ctx = llama_new_context_with_model(g_model, cparams);
+        if (g_ctx != nullptr) {
+            LOGI("Model loaded with n_ctx=%d", sz);
+            return JNI_TRUE;
+        }
     }
 
-    LOGI("Model loaded successfully");
-    return JNI_TRUE;
+    LOGE("Failed to create llama context");
+    free_loaded_locked();
+    return JNI_FALSE;
 }
 
 extern "C"
@@ -229,14 +237,14 @@ Java_com_example_localai_NativeEngine_generateReplyStream(
         n_prompt_tokens = static_cast<int>(tokens.size());
     }
 
-    llama_batch batch = llama_batch_init(512, 0, 1);
+    llama_batch batch = llama_batch_init(256, 0, 1);
 
-    for (int i = 0; i < n_prompt_tokens; i += 512) {
+    for (int i = 0; i < n_prompt_tokens; i += 256) {
         if (g_stop_requested.load()) {
             llama_batch_free(batch);
             return env->NewStringUTF("");
         }
-        int chunk = std::min(512, n_prompt_tokens - i);
+        int chunk = std::min(256, n_prompt_tokens - i);
         batch.n_tokens = chunk;
         for (int j = 0; j < chunk; ++j) {
             batch.token[j] = tokens[i + j];
