@@ -28,6 +28,15 @@ jobs:
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses
           sdkmanager --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk;26.1.10909125"
+      - name: Fetch llama.cpp engine
+        run: |
+          rm -rf app/src/main/cpp/llama.cpp
+          git clone --filter=blob:none --no-checkout https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+          cd app/src/main/cpp/llama.cpp
+          git fetch --tags --quiet
+          TAG=$(git tag -l "b38*" | sort -V | tail -n 1)
+          echo "Using llama.cpp tag: $TAG"
+          git checkout "$TAG"
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v5
       - name: Build Debug APK
