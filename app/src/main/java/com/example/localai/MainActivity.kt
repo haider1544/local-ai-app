@@ -90,7 +90,7 @@ fun LocalAiAppScreen(vm: ChatViewModel = viewModel()) {
     val speechLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { res ->
-        if (res.resultCode == ComponentActivity.RESULT_OK) {
+        if (res.resultCode == android.app.Activity.RESULT_OK) {
             val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim().orEmpty()
             if (spoken.isNotEmpty()) {
                 inputText = if (inputText.isBlank()) spoken else "$inputText $spoken"
